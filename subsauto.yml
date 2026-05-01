@@ -1,0 +1,173 @@
+name: Beast Mode Recon - v3 FAST (≤2hr)
+
+on:
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: "Target domain"
+        required: true
+        default: "example.com"
+
+permissions:
+  contents: write
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Install Go tools (parallel)
+        run: |
+          go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest &
+          go install github.com/tomnomnom/assetfinder@latest &
+          go install github.com/owasp-amass/amass/v4/...@master &
+          go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest &
+          go install github.com/projectdiscovery/httpx/cmd/httpx@latest &
+          go install github.com/projectdiscovery/alterx/cmd/alterx@latest &
+          go install github.com/d3mondev/puredns/v2@latest &
+          go install github.com/BP0825/gotator@latest &
+          go install github.com/tomnomnom/unfurl@latest &
+          wait
+          echo "$HOME/go/bin" >> $GITHUB_PATH
+
+      - name: Build massdns from source
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libssl-dev jq curl python3 python3-pip
+          git clone --depth 1 https://github.com/blechschmidt/massdns.git /tmp/massdns
+          cd /tmp/massdns && make -s
+          sudo cp bin/massdns /usr/local/bin/massdns
+
+      - name: Install dnsgen
+        run: pip3 install dnsgen --quiet --break-system-packages || pip3 install dnsgen --quiet
+
+      - name: Download resolvers + SecLists
+        run: |
+          curl -sL https://raw.githubusercontent.com/trickest/resolvers/main/resolvers.txt \
+            -o resolvers.txt
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/danielmiessler/SecLists.git
+          cd SecLists && git sparse-checkout set Discovery/DNS
+
+      - name: Create folders
+        run: mkdir -p results temp
+
+      # ── PASSIVE ──────────────────────────────
+      - name: Passive recon
+        run: |
+          D="${{ github.event.inputs.domain }}"
+
+          subfinder -d "$D" -silent -all -t 50 > temp/subfinder.txt &
+          assetfinder --subs-only "$D" > temp/assetfinder.txt &
+          timeout 15m amass enum -passive -d "$D" -o temp/amass.txt || true &
+
+          curl -s "https://crt.sh/?q=%25.$D&output=json" \
+            | jq -r '.[].name_value' 2>/dev/null \
+            | sed 's/\*\.//g' > temp/crtsh.txt &
+
+          curl -s "https://rapiddns.io/subdomain/$D?full=1&down=1" \
+            | grep -oP "[a-zA-Z0-9._-]+\.$D" > temp/rapiddns.txt &
+
+          curl -s "http://web.archive.org/cdx/search/cdx?url=*.$D&output=json&fl=original&collapse=urlkey&limit=5000" \
+            | jq -r '.[1:][]|.[0]' 2>/dev/null \
+            | unfurl -u domains 2>/dev/null \
+            | grep -E "$D$" > temp/wayback.txt &
+
+          curl -s "https://urlscan.io/api/v1/search/?q=domain:$D&size=10000" \
+            | jq -r '.results[].page.domain' 2>/dev/null \
+            | grep -E "$D$" > temp/urlscan.txt &
+
+          curl -s "https://otx.alienvault.com/api/v1/indicators/domain/$D/passive_dns" \
+            | jq -r '.passive_dns[].hostname' 2>/dev/null \
+            | grep -E "$D$" > temp/otx.txt &
+
+          curl -s "https://api.hackertarget.com/hostsearch/?q=$D" \
+            | cut -d',' -f1 | grep -E "$D$" > temp/hackertarget.txt &
+
+          wait
+
+          cat temp/*.txt 2>/dev/null \
+            | tr '[:upper:]' '[:lower:]' \
+            | grep -E "^([a-z0-9_-]+\.)+$D$" \
+            | sort -u > temp/passive.txt
+
+          echo "[passive] $(wc -l < temp/passive.txt)"
+
+      # ── BRUTE + PERMUTATION ───────────────────
+      - name: Brute + permutation (concurrent)
+        run: |
+          D="${{ github.event.inputs.domain }}"
+
+          puredns bruteforce \
+            SecLists/Discovery/DNS/subdomains-top1million-20000.txt \
+            "$D" -r resolvers.txt --rate-limit 500 -q \
+            | sort -u > temp/brute.txt &
+          BRUTE_PID=$!
+
+          alterx -list temp/passive.txt -silent > temp/alterx.txt 2>/dev/null || true
+          dnsgen temp/passive.txt > temp/dnsgen.txt 2>/dev/null || true
+          gotator -sub temp/passive.txt \
+            -perm SecLists/Discovery/DNS/dns-Jhaddix.txt \
+            -depth 1 -silent -md > temp/gotator.txt 2>/dev/null || true
+
+          cat temp/passive.txt temp/alterx.txt temp/dnsgen.txt temp/gotator.txt \
+            | sort -u > temp/permuted.txt
+
+          wait $BRUTE_PID
+          echo "[brute] $(wc -l < temp/brute.txt)"
+          echo "[permuted] $(wc -l < temp/permuted.txt)"
+
+      # ── RESOLVE ───────────────────────────────
+      - name: Resolve
+        run: |
+          D="${{ github.event.inputs.domain }}"
+
+          cat temp/passive.txt temp/permuted.txt temp/brute.txt \
+            | sort -u > temp/all.txt
+
+          puredns resolve temp/all.txt \
+            -r resolvers.txt --rate-limit 500 -q \
+            | sort -u > temp/resolved.txt
+
+          echo "[resolved] $(wc -l < temp/resolved.txt)"
+
+      # ── HTTPX — THE ONLY OUTPUT WE SAVE ──────
+      - name: HTTPX probe
+        run: |
+          D="${{ github.event.inputs.domain }}"
+
+          httpx -l temp/resolved.txt \
+            -silent \
+            -threads 100 \
+            -timeout 10 \
+            -follow-redirects \
+            -title \
+            -status-code \
+            -tech-detect \
+            -cdn \
+            -ip \
+            -content-length \
+            -o results/$D-httpx.txt
+
+          echo "[live] $(wc -l < results/$D-httpx.txt)"
+
+      # ── COMMIT TO REPO ────────────────────────
+      - name: Commit results
+        run: |
+          D="${{ github.event.inputs.domain }}"
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions@users.noreply.github.com"
+
+          git add results/
+          git diff --cached --quiet && echo "No new results" && exit 0
+
+          git commit -m "recon: $D — $(date -u '+%Y-%m-%d %H:%M')"
+          git push
